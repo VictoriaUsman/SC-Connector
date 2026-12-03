@@ -400,11 +400,15 @@ export const SP_REPORT_METADATA: Record<string, SpReportMeta> = {
   },
 
   INBOUND_EXPIRATION: {
-    description: "Expiration dates and lot codes entered in Send to Amazon, one row per inbound plan item (FBA Inbound API v2024-03-20)",
+    description: "One row per item in each inbound shipment, with FBA shipment number, lot, expiration and alert state (FBA Inbound API v2024-03-20)",
     format: "tsv",
     columns: [
       "inbound_plan_id", "plan_name", "plan_status", "plan_last_updated",
-      "msku", "asin", "fnsku", "quantity", "expiration", "lot_code",
+      "shipment_id", "shipment_confirmation_id", "shipment_status",
+      "destination_type", "destination_fc", "tracking_ids",
+      "bill_of_lading_number", "freight_bill_number", "item_source",
+      "msku", "asin", "fnsku", "quantity", "lot_code", "expiration",
+      "alert_state", "days_to_expiry", "snapshot",
     ],
   },
 

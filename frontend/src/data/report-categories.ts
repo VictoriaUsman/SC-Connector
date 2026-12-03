@@ -101,7 +101,7 @@ export const SP_REPORT_CATEGORIES: ReportCategory[] = [
       {
         id: "INBOUND_EXPIRATION",
         label: "Inbound Shipment Expiration Dates",
-        description: "Expiration dates and lot codes entered in Send to Amazon, per inbound plan item, via the FBA Inbound API",
+        description: "One row per item in each inbound shipment (FBA number, SKU, lot, quantity, expiration) with an alert state: missing, expired, or expiring within 90 days. A blank expiration means Amazon has no date on file; it does not mean the product needs one",
         constraint: "Covers inbound plans last updated on or after the start date. Requires the Amazon Fulfillment role on the seller's SP-API authorization.",
       },
     ],

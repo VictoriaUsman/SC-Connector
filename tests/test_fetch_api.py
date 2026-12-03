@@ -183,10 +183,25 @@ class TestDispatchInboundExpiration:
     def test_routes_to_inbound_client_with_start_date(self):
         from fetch_api import main as fa
 
+        from shared.inbound_client import InboundPullResult, PlanFailure
+
         op = {"handler": "inbound_expiration"}
         with patch.object(fa.inbound_client, "fetch_inbound_expirations",
-                          return_value=[{"msku": "A"}]) as mock_fetch:
+                          return_value=InboundPullResult(rows=[{"msku": "A"}])) as mock_fetch:
             rows = fa._dispatch(op, "itsbodily", "US", date(2026, 11, 1), date(2026, 11, 12), {})
+            _, problem = fa._dispatch_full(op, "itsbodily", "US", date(2026, 11, 1), date(2026, 11, 12), {})
 
-        mock_fetch.assert_called_once_with("itsbodily", "US", date(2026, 11, 1))
+        mock_fetch.assert_called_with("itsbodily", "US", date(2026, 11, 1))
         assert rows == [{"msku": "A"}]
+        assert problem is None
+
+    def test_incomplete_pull_reports_a_problem(self):
+        from fetch_api import main as fa
+        from shared.inbound_client import InboundPullResult, PlanFailure
+
+        op = {"handler": "inbound_expiration"}
+        partial = InboundPullResult(rows=[], failures=[PlanFailure("P1", "boom")])
+        with patch.object(fa.inbound_client, "fetch_inbound_expirations", return_value=partial):
+            _, problem = fa._dispatch_full(op, "c", "US", date(2026, 11, 1), date(2026, 11, 1), {})
+
+        assert "P1" in problem and "boom" in problem

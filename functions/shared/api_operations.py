@@ -101,9 +101,14 @@ API_OPERATIONS: dict[str, dict] = {
         "api_source": "sp_api",
         "label": "Inbound Shipment Expiration Dates",
         "description": (
-            "Expiration dates (and lot codes) entered in Send to Amazon, one "
-            "row per inbound plan item, from the FBA Inbound API (v2024-03-20). "
-            "Covers plans last updated on or after the start date."
+            "Shipment-level inbound contents from the FBA Inbound API "
+            "(v2024-03-20): one row per item per shipment with the FBA "
+            "shipment number, lot code, quantity and expiration date, plus an "
+            "alert state (missing / expired / expiring_soon within 90 days). "
+            "A blank expiration means Amazon has no date on file, not that "
+            "the product needs one. Covers plans last updated on or after the "
+            "start date; results are also stored in Supabase "
+            "(inbound_expiration_alerts)."
         ),
         "handler": "inbound_expiration",
         "aggregation": None,
