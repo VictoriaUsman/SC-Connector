@@ -201,6 +201,108 @@ CREATE TABLE IF NOT EXISTS app_config (
 );
 
 -- ---------------------------------------------------------------------
+-- FBA inbound expiration snapshots (INBOUND_EXPIRATION operation).
+--
+-- Written by functions/shared/inbound_store.py: one plan's rows are replaced
+-- in a single transaction, only after every Amazon page for that plan was
+-- fetched, so a failed refresh keeps the last complete snapshot. Scoped by
+-- (client_id, marketplace, inbound_plan_id). marketplace_timezone is copied
+-- from config.MARKETPLACE_TIMEZONES at sync time so the alert view can use the
+-- marketplace's own calendar date without a second copy of that mapping.
+-- ---------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS inbound_plans (
+    client_id text NOT NULL,
+    marketplace text NOT NULL,
+    inbound_plan_id text NOT NULL,
+    plan_name text,
+    plan_status text,
+    plan_created_at timestamptz,
+    plan_last_updated_at timestamptz,   -- Amazon's lastUpdatedAt
+    marketplace_timezone text NOT NULL,
+    fetched_at timestamptz NOT NULL,    -- when this pull started reading the plan
+    synced_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, marketplace, inbound_plan_id)
+);
+
+CREATE TABLE IF NOT EXISTS inbound_plan_shipments (
+    client_id text NOT NULL,
+    marketplace text NOT NULL,
+    inbound_plan_id text NOT NULL,
+    shipment_id text NOT NULL,                -- API path id
+    shipment_confirmation_id text,            -- the FBA... number in Shipping Queue
+    shipment_name text,
+    shipment_status text,
+    destination_type text,
+    destination_warehouse_id text,
+    tracking_ids text,                        -- ';'-joined small-parcel tracking ids
+    bill_of_lading_number text,
+    freight_bill_number text,
+    PRIMARY KEY (client_id, marketplace, inbound_plan_id, shipment_id),
+    FOREIGN KEY (client_id, marketplace, inbound_plan_id)
+        REFERENCES inbound_plans (client_id, marketplace, inbound_plan_id) ON DELETE CASCADE
+);
+
+-- shipment_id = '' marks plan-level items not yet assigned to a shipment.
+-- line_no keeps identical SKU/lot/date lines distinct and replays deterministic.
+CREATE TABLE IF NOT EXISTS inbound_plan_items (
+    client_id text NOT NULL,
+    marketplace text NOT NULL,
+    inbound_plan_id text NOT NULL,
+    shipment_id text NOT NULL DEFAULT '',
+    line_no int NOT NULL,
+    msku text,
+    asin text,
+    fnsku text,
+    quantity int,
+    lot_code text,
+    expiration date,                          -- NULL: Amazon supplied no date
+    PRIMARY KEY (client_id, marketplace, inbound_plan_id, shipment_id, line_no),
+    FOREIGN KEY (client_id, marketplace, inbound_plan_id)
+        REFERENCES inbound_plans (client_id, marketplace, inbound_plan_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbound_items_expiration ON inbound_plan_items (expiration);
+
+-- Alert rows, evaluated on the marketplace's current calendar date:
+--   expiration absent                    -> missing
+--   before today                         -> expired
+--   today .. today + 90 days (inclusive) -> expiring_soon
+--   later                                -> not listed
+-- "missing" means Amazon supplied no date; it does not mean the product needs
+-- one. Voided/errored plans and cancelled shipments are excluded. Sample:
+--   SELECT * FROM inbound_expiration_alerts
+--   WHERE client_id = 'acme' AND marketplace = 'US' ORDER BY expiration NULLS FIRST;
+CREATE OR REPLACE VIEW inbound_expiration_alerts
+WITH (security_invoker = true) AS
+SELECT
+    i.client_id, i.marketplace, i.inbound_plan_id, p.plan_name, p.plan_status,
+    p.plan_last_updated_at,
+    NULLIF(i.shipment_id, '') AS shipment_id,
+    s.shipment_confirmation_id, s.shipment_status, s.destination_warehouse_id,
+    i.msku, i.asin, i.fnsku, i.lot_code, i.quantity, i.expiration,
+    CASE
+        WHEN i.expiration IS NULL THEN 'missing'
+        WHEN i.expiration < d.today THEN 'expired'
+        ELSE 'expiring_soon'
+    END AS alert_state,
+    i.expiration - d.today AS days_to_expiry,
+    d.today AS evaluated_on
+FROM inbound_plan_items i
+JOIN inbound_plans p
+  ON p.client_id = i.client_id AND p.marketplace = i.marketplace
+ AND p.inbound_plan_id = i.inbound_plan_id
+LEFT JOIN inbound_plan_shipments s
+  ON s.client_id = i.client_id AND s.marketplace = i.marketplace
+ AND s.inbound_plan_id = i.inbound_plan_id AND s.shipment_id = i.shipment_id
+CROSS JOIN LATERAL (
+    SELECT (now() AT TIME ZONE p.marketplace_timezone)::date AS today
+) d
+WHERE COALESCE(p.plan_status, '') NOT IN ('VOIDED', 'ERRORED')
+  AND COALESCE(s.shipment_status, '') NOT IN ('CANCELLED', 'DELETED', 'ABANDONED')
+  AND (i.expiration IS NULL OR i.expiration <= d.today + 90);
+
+-- ---------------------------------------------------------------------
 -- Row Level Security — only `jobs` is readable by the anon/PostgREST
 -- role (the frontend's realtime dashboard). Every other table is
 -- service-role-only: server-side code connects via psycopg2 as the
@@ -220,6 +322,14 @@ ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bot_configs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bot_activity ENABLE ROW LEVEL SECURITY;
 ALTER TABLE slack_thread_anchors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inbound_plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inbound_plan_shipments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inbound_plan_items ENABLE ROW LEVEL SECURITY;
+
+-- No anon/authenticated policies on the inbound tables: service-role only. The
+-- view runs as its caller (security_invoker), so it inherits that; the REVOKE is
+-- belt-and-braces against Supabase's default grants on new public objects.
+REVOKE ALL ON inbound_expiration_alerts FROM anon, authenticated;
 
 DROP POLICY IF EXISTS jobs_public_read ON jobs;
 CREATE POLICY jobs_public_read ON jobs FOR SELECT TO anon USING (true);

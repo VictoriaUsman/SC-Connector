@@ -72,7 +72,7 @@ def handler(request: flask.Request) -> tuple[dict, int]:
         start_date = _parse_date(report_date_str) or date.today()
         end_date = _parse_date(report_end_date_str) or start_date
 
-        rows = _dispatch(op, client_id, marketplace, start_date, end_date, report_params)
+        rows, problem = _dispatch_full(op, client_id, marketplace, start_date, end_date, report_params)
 
         content = rows_to_tsv(rows)
         if not content:
@@ -113,14 +113,22 @@ def handler(request: flask.Request) -> tuple[dict, int]:
         )
 
         if job_id:
-            update_job_status(
-                job_id,
-                "completed",
-                gdrive_file_id=result["file_id"],
-                gdrive_folder_id=result["folder_id"],
-                gdrive_path=result["path"],
-                row_count=len(rows),
-            )
+            drive_fields = {
+                "gdrive_file_id": result["file_id"],
+                "gdrive_folder_id": result["folder_id"],
+                "gdrive_path": result["path"],
+                "row_count": len(rows),
+            }
+            if problem:
+                # The file is delivered, but the pull was not complete (plans that
+                # could not be refreshed, or a time/pagination limit). Mark the job
+                # failed so the UI shows why instead of presenting it as a clean run.
+                update_job_status(
+                    job_id, "failed", **drive_fields,
+                    error_details={"message": problem, "phase": "fetch_api", "code": "PARTIAL_PULL"},
+                )
+            else:
+                update_job_status(job_id, "completed", **drive_fields)
 
         logger.info(
             "API operation delivered to Drive",
@@ -128,7 +136,7 @@ def handler(request: flask.Request) -> tuple[dict, int]:
         )
 
         return {
-            "status": "completed",
+            "status": "partial" if problem else "completed",
             "drive_file_id": result["file_id"],
             "drive_path": result["path"],
             "report_date": start_date.isoformat(),
@@ -190,7 +198,37 @@ def _dispatch(
     end_date: date,
     report_params: dict,
 ) -> list[dict]:
-    """Route to the right client method based on the operation's handler key."""
+    """Route to the right client method; rows only (see :func:`_dispatch_full`)."""
+    return _dispatch_full(op, client_id, marketplace, start_date, end_date, report_params)[0]
+
+
+def _dispatch_full(
+    op: dict,
+    client_id: str,
+    marketplace: str,
+    start_date: date,
+    end_date: date,
+    report_params: dict,
+) -> tuple[list[dict], str | None]:
+    """Route by handler key; returns ``(rows, problem)``.
+
+    *problem* is a one-line description of an incomplete pull (only the inbound
+    sync can report one today), or None.
+    """
+    if op.get("handler") == "inbound_expiration":
+        pulled = inbound_client.fetch_inbound_expirations(client_id, marketplace, start_date)
+        return pulled.rows, pulled.problem_summary()
+    return _dispatch_rows(op, client_id, marketplace, start_date, end_date, report_params), None
+
+
+def _dispatch_rows(
+    op: dict,
+    client_id: str,
+    marketplace: str,
+    start_date: date,
+    end_date: date,
+    report_params: dict,
+) -> list[dict]:
     handler_key = op.get("handler")
     aggregation = op.get("aggregation") or "WEEK"
 
@@ -232,9 +270,6 @@ def _dispatch(
                 extra={"client_id": client_id, "marketplace": marketplace, "row_count": len(rows)},
             )
         return rows
-
-    if handler_key == "inbound_expiration":
-        return inbound_client.fetch_inbound_expirations(client_id, marketplace, start_date)
 
     raise ValueError(f"No fetch handler implemented for '{handler_key}'")
 
